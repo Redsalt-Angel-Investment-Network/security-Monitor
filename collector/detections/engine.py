@@ -14,6 +14,7 @@ number of messages a human sees small and meaningful.
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
+from typing import Optional
 
 from .. import db
 from ..config import ALERT_COOLDOWN_MINUTES, SEVERITY_RANK
@@ -45,6 +46,7 @@ POSTURE_RULES: list[PostureRule] = [
 class FindingChange:
     kind: str           # "opened" | "worsened" | "resolved"
     finding: Finding
+    source: Optional[str] = None   # the key whose event caused the change
 
 
 def _cooldown(rule: Rule) -> int:
@@ -67,7 +69,12 @@ def run_detections(event: Event, conn: Connection) -> list[Alert]:
     return alerts
 
 
-def run_posture(event: Event, conn: Connection) -> list[FindingChange]:
+def run_posture(
+    event: Event,
+    conn: Connection,
+    source: Optional[str] = None,
+    event_id: Optional[int] = None,
+) -> list[FindingChange]:
     changes: list[FindingChange] = []
     for rule in POSTURE_RULES:
         if rule.event_type != event.event_type:
@@ -77,19 +84,19 @@ def run_posture(event: Event, conn: Connection) -> list[FindingChange]:
 
             if isinstance(result, Passed):
                 if existing is not None:
-                    db.resolve_finding(conn, existing["id"])
-                    changes.append(FindingChange("resolved", _from_row(existing)))
+                    db.resolve_finding(conn, existing["id"], source, event_id)
+                    changes.append(FindingChange("resolved", _from_row(existing), source))
                 continue
 
             f = result
             if existing is None:
                 db.open_finding(conn, f.rule_id, f.entity, f.severity, f.title, f.detail, f.fix)
-                changes.append(FindingChange("opened", f))
+                changes.append(FindingChange("opened", f, source))
             else:
                 worse = SEVERITY_RANK[f.severity] > SEVERITY_RANK[existing["severity"]]
                 db.refresh_finding(conn, existing["id"], f.severity, f.title, f.detail, f.fix)
                 if worse:
-                    changes.append(FindingChange("worsened", f))
+                    changes.append(FindingChange("worsened", f, source))
     return changes
 
 

@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS events (
     process     TEXT,
     message     TEXT,
     raw         TEXT NOT NULL,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    -- WHICH KEY sent this, taken from authentication - never from the event
+    -- body, which the sender controls (THREAT_MODEL.md TM-09).
+    ingest_source TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_lookup
     ON events (event_type, user, source_ip, timestamp);
@@ -74,7 +77,11 @@ CREATE TABLE IF NOT EXISTS findings (
     status      TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
     first_seen  TEXT NOT NULL,
     last_seen   TEXT NOT NULL,
-    resolved_at TEXT
+    resolved_at TEXT,
+    -- What closed it: the key name and the event, so a suspicious "fixed"
+    -- can be traced and that key revoked.
+    resolved_by       TEXT,
+    resolved_event_id INTEGER
 );
 -- At most ONE open finding per rule + entity.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_open
@@ -109,21 +116,29 @@ def init_db() -> None:
         # crashes better - the right default for a small always-on server.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
-        # Migrate DBs created before alerts had `entity` / `fix` columns.
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(alerts)")}
-        for col in ("entity", "fix"):
-            if col not in cols:
-                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        # Migrate DBs created by older versions. ALTER TABLE ... ADD COLUMN
+        # doesn't touch existing rows, so the append-only triggers allow it.
+        _add_missing(conn, "alerts", {"entity": "TEXT NOT NULL DEFAULT ''",
+                                      "fix": "TEXT NOT NULL DEFAULT ''"})
+        _add_missing(conn, "events", {"ingest_source": "TEXT"})
+        _add_missing(conn, "findings", {"resolved_by": "TEXT", "resolved_event_id": "INTEGER"})
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts (rule_id, entity, created_at)"
         )
 
 
-def insert_event(conn: sqlite3.Connection, event: Event) -> int:
+def _add_missing(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    have = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, decl in columns.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def insert_event(conn: sqlite3.Connection, event: Event, ingest_source: Optional[str] = None) -> int:
     cur = conn.execute(
-        """INSERT INTO events (timestamp, agent_id, host, source, event_type,
-                               user, source_ip, process, message, raw, received_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO events (timestamp, agent_id, host, source, event_type, user,
+                               source_ip, process, message, raw, received_at, ingest_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             event.timestamp.isoformat(),
             event.agent_id,
@@ -136,6 +151,7 @@ def insert_event(conn: sqlite3.Connection, event: Event) -> int:
             event.message,
             json.dumps(event.raw),
             _now(),
+            ingest_source,
         ),
     )
     return cur.lastrowid
@@ -209,11 +225,18 @@ def refresh_finding(conn, finding_id, severity, title, detail, fix) -> None:
     )
 
 
-def resolve_finding(conn: sqlite3.Connection, finding_id: int) -> None:
+def resolve_finding(
+    conn: sqlite3.Connection,
+    finding_id: int,
+    resolved_by: Optional[str] = None,
+    resolved_event_id: Optional[int] = None,
+) -> None:
     now = _now()
     conn.execute(
-        "UPDATE findings SET status = 'resolved', resolved_at = ?, last_seen = ? WHERE id = ?",
-        (now, now, finding_id),
+        """UPDATE findings SET status = 'resolved', resolved_at = ?, last_seen = ?,
+                                resolved_by = ?, resolved_event_id = ?
+           WHERE id = ?""",
+        (now, now, resolved_by, resolved_event_id, finding_id),
     )
 
 

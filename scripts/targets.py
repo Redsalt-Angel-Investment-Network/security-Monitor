@@ -33,7 +33,7 @@ def normalize(url: str) -> str:
 def read_lines() -> list[str]:
     if not ENV.exists():
         raise SystemExit("No .env yet: run `python scripts/setup.py` first.")
-    return ENV.read_text(encoding="utf-8").splitlines()
+    return ENV.read_text(encoding="utf-8-sig").splitlines()
 
 
 def current(lines: list[str]) -> list[str]:

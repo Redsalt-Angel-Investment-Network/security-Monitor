@@ -67,6 +67,8 @@ python -m collector.digest                            # preview the daily digest
 
 Current findings as JSON: `GET /findings` with your `X-API-Key` header.
 
+When something fires, [RUNBOOKS.md](RUNBOOKS.md) says how to confirm it and fix it.
+
 ## Layout
 
 ```
@@ -92,12 +94,26 @@ agent/
 scripts/setup.py          generates .env with per-source keys
 tests/                    python -m unittest discover -s tests
 atomic-tests/             attack yourself to verify detections
+AGENTS.md                 instructions for AI coding agents working on this repo
+FEATURES.md               product scope: who it's for, features, non-goals
+ARCHITECTURE.md           components, deployment, data model, design decisions
+HOW_IT_WORKS.md           tour of the pipeline, sources, rules and storage
+THREAT_MODEL.md           how the monitor itself could be attacked (STRIDE)
+SECURITY.md               reporting vulnerabilities; operator security checklist
+RUNBOOKS.md               per rule: confirm it's real, then fix it
 ```
 
 ## Security principles
 
 - **Secure by default.** The collector refuses to start with a placeholder or
   short key; keys are compared in constant time; each source has its own key.
+- **Keys are scoped.** Only the web checker's key can send the events that
+  open and close findings, so a key stolen from a laptop can't mark your
+  exposed `.env` as fixed. Every event records which key sent it, and a
+  critical or high finding closing is announced straight away.
+- **Attacker-controlled text is contained.** Event fields are size-capped and
+  can't contain control characters; Slack text is escaped; batches, bodies and
+  events per minute are limited. See [THREAT_MODEL.md](THREAT_MODEL.md).
 - **Agents push; the collector never dials in.** A compromised endpoint can't
   use the monitor as a pivot.
 - **The event log is append-only** (enforced with SQLite triggers). Attackers

@@ -34,6 +34,12 @@ python agent/simulate.py --failures 6 --user victim
 Point it elsewhere with `--collector http://host:8000` and `--api-key ...`, or
 the `SM_COLLECTOR_URL` / `SM_API_KEY` environment variables.
 
+**Keys are scoped.** The web checker uses its own key (`SM_WEBCHECK_KEY`) and
+is the only source allowed to send web-check events, the ones that open and
+close findings. Endpoint agents use any other key and may send anything else.
+A key sending the wrong kind of event is refused with `403`. See
+[THREAT_MODEL.md](../THREAT_MODEL.md) (TM-01) for why.
+
 ## Add Sysmon (strongly recommended)
 
 The raw Security log is thin. [Sysmon](https://learn.microsoft.com/sysinternals/downloads/sysmon)

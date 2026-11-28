@@ -22,7 +22,7 @@ def _load_dotenv() -> None:
     env_file = BASE_DIR / ".env"
     if not env_file.exists():
         return
-    for line in env_file.read_text(encoding="utf-8").splitlines():
+    for line in env_file.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -54,8 +54,63 @@ def _parse_keys(spec: str) -> dict[str, str]:
 
 
 API_KEYS: dict[str, str] = _parse_keys(os.environ.get("SM_API_KEYS", ""))
-if os.environ.get("SM_API_KEY"):
+# setup.py also writes SM_API_KEY (the agents' key) for tools run on this
+# machine. Only add it as "default" if it isn't already one of the named keys,
+# otherwise it would pick up the wide-open "default" scope below.
+if os.environ.get("SM_API_KEY") and os.environ["SM_API_KEY"] not in API_KEYS.values():
     API_KEYS.setdefault("default", os.environ["SM_API_KEY"])
+
+# --- Key scopes: which event types each key may send ------------------------
+# Posture events ("is /.env exposed?", "is the site up?") can OPEN and CLOSE
+# findings, so only the web checker may send them. Otherwise a key stolen from
+# a laptop could quietly mark your exposed .env as fixed (THREAT_MODEL.md,
+# TM-01/TM-04). Every posture rule's event_type must be listed here; a test
+# enforces that.
+WEB_CHECK_EVENT_TYPES = frozenset({
+    "http_check", "tls_check", "header_check", "exposed_files",
+    "port_check", "email_dns", "domain_check",
+})
+ANY = "*"
+
+
+def _parse_scopes(spec: str) -> dict[str, frozenset[str]]:
+    """SM_KEY_SCOPES=office-pc=authentication_failure|process_create,ci=*"""
+    scopes: dict[str, frozenset[str]] = {}
+    for item in spec.split(","):
+        name, sep, types = item.strip().partition("=")
+        if sep and name.strip():
+            scopes[name.strip()] = frozenset(t.strip() for t in types.split("|") if t.strip())
+    return scopes
+
+
+KEY_SCOPES = _parse_scopes(os.environ.get("SM_KEY_SCOPES", ""))
+
+
+def may_send(source: str, event_type: str) -> bool:
+    """Is the key named `source` allowed to send this event type?
+
+    Defaults: the `webcheck` key sends only web-check events; a lone `default`
+    key (single-key quick start: nothing to keep apart) may send anything;
+    every other key sends anything EXCEPT web-check events. SM_KEY_SCOPES
+    overrides per key.
+    """
+    if source in KEY_SCOPES:
+        allowed = KEY_SCOPES[source]
+        return ANY in allowed or event_type in allowed
+    if source == "webcheck":
+        return event_type in WEB_CHECK_EVENT_TYPES
+    if source == "default":
+        return True
+    return event_type not in WEB_CHECK_EVENT_TYPES
+
+
+# --- Ingest limits (THREAT_MODEL.md TM-15) ----------------------------------
+# The events table is append-only, so junk can never be cleaned out. Cap what
+# one request, one event and one key per minute can put in it.
+MAX_BATCH_EVENTS = 500
+MAX_RAW_BYTES = 64 * 1024              # per event, serialized
+MAX_BODY_BYTES = 16 * 1024 * 1024      # per request
+MAX_EVENTS_PER_MINUTE = int(os.environ.get("SM_MAX_EVENTS_PER_MINUTE") or 10_000)  # per key
 
 
 def config_problems() -> list[str]:
@@ -65,6 +120,9 @@ def config_problems() -> list[str]:
     problems = []
     if not API_KEYS:
         problems.append("no API key set: run `python scripts/setup.py` or set SM_API_KEYS")
+    for name in KEY_SCOPES:
+        if name not in API_KEYS:
+            problems.append(f"SM_KEY_SCOPES names '{name}', which is not a key in SM_API_KEYS")
     for name, key in API_KEYS.items():
         if key == INSECURE_DEFAULT_KEY or key.startswith("change-me"):
             problems.append(f"API key '{name}' is a placeholder value")
@@ -72,6 +130,9 @@ def config_problems() -> list[str]:
             problems.append(f"API key '{name}' is shorter than {MIN_KEY_LENGTH} characters")
     return problems
 
+
+# SM_DEBUG=1 turns on the interactive API docs at /docs. Off in production.
+DEBUG = os.environ.get("SM_DEBUG", "") == "1"
 
 # --- Alerting ---------------------------------------------------------------
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}

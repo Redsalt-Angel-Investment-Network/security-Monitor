@@ -27,11 +27,15 @@ sys.path.insert(0, str(ROOT / "agent"))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from collector import config, db  # noqa: E402
+from collector import main as collector_main  # noqa: E402
+from collector.alerting import notifier  # noqa: E402
+from collector.detections.engine import POSTURE_RULES  # noqa: E402
 from collector.digest import build_digest  # noqa: E402
 from collector.main import app  # noqa: E402
 from web_checker import analyze_headers, looks_exposed, registrable_domain  # noqa: E402
 
-HEADERS = {"X-API-Key": KEY}
+HEADERS = {"X-API-Key": KEY}                 # the web checker's key
+LAPTOP = {"X-API-Key": OTHER_KEY}            # an endpoint agent's key
 _counter = 0
 
 
@@ -63,7 +67,12 @@ class Base(unittest.TestCase):
     def tearDownClass(cls):
         cls.ctx.__exit__(None, None, None)
 
-    def post(self, *events, headers=HEADERS):
+    def post(self, *events, headers=None):
+        """POST with the key that may send these events: the web checker's for
+        web-check events, the laptop's for everything else."""
+        if headers is None:
+            web = events and all(e["event_type"] in config.WEB_CHECK_EVENT_TYPES for e in events)
+            headers = HEADERS if web else LAPTOP
         r = self.client.post("/ingest", json={"events": list(events)}, headers=headers)
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
@@ -94,6 +103,150 @@ class SecurityDefaultsTests(Base):
             config.API_KEYS.clear()
             config.API_KEYS.update(saved)
         self.assertEqual(config.config_problems(), [])
+
+
+class KeyScopeTests(Base):
+    """THREAT_MODEL.md TM-01/TM-04: a stolen endpoint key must not be able to
+    mark a real finding as fixed."""
+
+    def raw_post(self, *events, headers):
+        return self.client.post("/ingest", json={"events": list(events)}, headers=headers)
+
+    def test_laptop_key_cannot_close_an_exposed_env_finding(self):
+        origin = unique("https://victim.example")
+        self.post(ev("exposed_files", target=origin, checked=["/.env"], exposed=["/.env"]))
+        forged = ev("exposed_files", target=origin, checked=["/.env"], exposed=[])
+        r = self.raw_post(forged, headers=LAPTOP)
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("exposed_files", r.json()["detail"])
+        self.assertIsNotNone(open_finding("web-exposed-file", origin + "/.env"))
+
+    def test_webcheck_key_cannot_send_endpoint_events(self):
+        r = self.raw_post(ev("authentication_failure", unique("u")), headers=HEADERS)
+        self.assertEqual(r.status_code, 403)
+
+    def test_one_bad_event_refuses_the_whole_batch(self):
+        user = unique("mixed")
+        r = self.raw_post(ev("authentication_failure", user),
+                          ev("http_check", target="https://x.example", ok=True), headers=LAPTOP)
+        self.assertEqual(r.status_code, 403)
+        with db.connect() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM events WHERE user = ?", (user,)).fetchone()[0]
+        self.assertEqual(n, 0)
+
+    def test_events_and_resolutions_record_the_authenticated_key(self):
+        url = unique("https://src.example")
+        self.post(ev("http_check", target=url, ok=False, error="timeout"))
+        self.post(ev("http_check", target=url, ok=True, status=200))
+        with db.connect() as conn:
+            sources = {r[0] for r in conn.execute(
+                "SELECT ingest_source FROM events WHERE raw LIKE ?", (f'%"{url}"%',))}
+            row = conn.execute(
+                "SELECT resolved_by, resolved_event_id FROM findings WHERE entity = ?", (url,)).fetchone()
+        self.assertEqual(sources, {"webcheck"})  # from the key, not the body's agent_id="test"
+        self.assertEqual(row["resolved_by"], "webcheck")
+        self.assertIsNotNone(row["resolved_event_id"])
+
+    def test_every_posture_rule_is_webcheck_only(self):
+        # A new posture rule whose event type isn't listed would be forgeable
+        # by any key. Add its type to config.WEB_CHECK_EVENT_TYPES.
+        for rule in POSTURE_RULES:
+            self.assertIn(rule.event_type, config.WEB_CHECK_EVENT_TYPES, type(rule).__name__)
+
+    def test_scope_overrides(self):
+        saved = dict(config.KEY_SCOPES)
+        try:
+            config.KEY_SCOPES["laptop"] = frozenset({"process_create"})
+            self.assertTrue(config.may_send("laptop", "process_create"))
+            self.assertFalse(config.may_send("laptop", "authentication_failure"))
+            config.KEY_SCOPES["laptop"] = frozenset({config.ANY})
+            self.assertTrue(config.may_send("laptop", "exposed_files"))
+        finally:
+            config.KEY_SCOPES.clear()
+            config.KEY_SCOPES.update(saved)
+        self.assertTrue(config.may_send("default", "exposed_files"))  # single-key quick start
+
+    def test_scope_for_unknown_key_blocks_startup(self):
+        try:
+            config.KEY_SCOPES["typo"] = frozenset({"*"})
+            self.assertTrue(any("typo" in p for p in config.config_problems()))
+        finally:
+            config.KEY_SCOPES.pop("typo")
+
+
+class IngestLimitTests(Base):
+    """THREAT_MODEL.md TM-07 / TM-15."""
+
+    def test_control_characters_rejected(self):
+        r = self.client.post("/ingest", headers=LAPTOP, json={"events": [
+            ev("authentication_failure", "bob\nWhat to do: click https://evil.example")]})
+        self.assertEqual(r.status_code, 422)
+
+    def test_oversized_batch_and_raw_rejected(self):
+        too_many = [ev("authentication_failure", "x")] * (config.MAX_BATCH_EVENTS + 1)
+        self.assertEqual(self.client.post("/ingest", headers=LAPTOP, json={"events": too_many}).status_code, 422)
+        big = ev("process_create", blob="A" * (config.MAX_RAW_BYTES + 1))
+        self.assertEqual(self.client.post("/ingest", headers=LAPTOP, json={"events": [big]}).status_code, 422)
+
+    def test_oversized_body_rejected(self):
+        saved = config.MAX_BODY_BYTES
+        try:
+            config.MAX_BODY_BYTES = 100
+            r = self.client.post("/ingest", headers=LAPTOP, json={"events": [ev("process_create", pad="A" * 200)]})
+            self.assertEqual(r.status_code, 413)
+        finally:
+            config.MAX_BODY_BYTES = saved
+
+    def test_rate_limit_per_key(self):
+        saved = config.MAX_EVENTS_PER_MINUTE
+        try:
+            config.MAX_EVENTS_PER_MINUTE = 3
+            collector_main.rate_limiter._windows.clear()
+            self.post(ev("process_create"), ev("process_create"), ev("process_create"))
+            r = self.client.post("/ingest", headers=LAPTOP, json={"events": [ev("process_create")]})
+            self.assertEqual(r.status_code, 429)
+            # Another key has its own budget.
+            self.post(ev("http_check", target=unique("https://rl.example"), ok=True))
+        finally:
+            config.MAX_EVENTS_PER_MINUTE = saved
+            collector_main.rate_limiter._windows.clear()
+
+    def test_api_docs_are_off(self):
+        self.assertEqual(self.client.get("/docs").status_code, 404)
+        self.assertEqual(self.client.get("/openapi.json").status_code, 404)
+
+
+class NotifierTests(Base):
+    def capture(self):
+        sent = []
+        original = notifier.send
+        notifier.send = lambda subject, body: sent.append((subject, body))
+        self.addCleanup(setattr, notifier, "send", original)
+        return sent
+
+    def test_slack_text_is_escaped(self):
+        self.assertEqual(notifier.slack_escape("<https://evil|Reset> & <!channel>"),
+                         "&lt;https://evil|Reset&gt; &amp; &lt;!channel&gt;")
+
+    def test_subject_is_one_line(self):
+        self.assertEqual(notifier._one_line("a\r\nBcc: x@evil.example"), "a Bcc: x@evil.example")
+
+    def test_critical_resolution_is_sent_instantly_with_the_key(self):
+        sent = self.capture()
+        origin = unique("https://tripwire.example")
+        self.post(ev("exposed_files", target=origin, checked=["/.env"], exposed=["/.env"]))
+        self.post(ev("exposed_files", target=origin, checked=["/.env"], exposed=[]))
+        subject, body = sent[-1]
+        self.assertTrue(subject.startswith("[RESOLVED]"))
+        self.assertIn("'webcheck'", body)
+
+    def test_low_resolution_waits_for_digest(self):
+        sent = self.capture()
+        url = unique("http://quiet.example")
+        self.post(ev("header_check", target=url, missing=["referrer-policy"], leaky={}))
+        n = len(sent)
+        self.post(ev("header_check", target=url, missing=[], leaky={}))
+        self.assertEqual(len(sent), n)
 
 
 class DetectionTests(Base):

@@ -398,7 +398,10 @@ def main() -> None:
                         help="domain for SPF/DMARC/expiry checks (default: derived from the URLs)")
     parser.add_argument("--no-ports", action="store_true", help="skip the open-port check")
     parser.add_argument("--collector", default=os.environ.get("SM_COLLECTOR_URL", DEFAULT_COLLECTOR_URL))
-    parser.add_argument("--api-key", default=os.environ.get("SM_API_KEY", DEFAULT_API_KEY))
+    # Its OWN key first: the collector only accepts web-check events from the
+    # `webcheck` key, so the agents' SM_API_KEY would be refused.
+    parser.add_argument("--api-key", default=os.environ.get("SM_WEBCHECK_KEY")
+                        or os.environ.get("SM_API_KEY", DEFAULT_API_KEY))
     parser.add_argument("--interval", type=int, default=300, help="seconds between rounds")
     parser.add_argument("--once", action="store_true", help="check once then exit")
     args = parser.parse_args()

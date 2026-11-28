@@ -21,7 +21,7 @@ def _load_dotenv() -> None:
     """Pick up SM_* settings from the project's .env (real env vars win)."""
     env_file = Path(__file__).resolve().parent.parent / ".env"
     if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, _, value = line.partition("=")
@@ -52,10 +52,19 @@ class Event:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+# The collector refuses batches over 500 events; stay well under it.
+BATCH_SIZE = 200
+
+
 def ship(events: list[Event], collector_url: str, api_key: str) -> None:
-    """POST a batch of events to the collector's /ingest endpoint."""
+    """POST events to the collector's /ingest endpoint, in chunks."""
     if not api_key:
         raise SystemExit("No API key: set SM_API_KEY (run `python scripts/setup.py` to create one).")
+    for start in range(0, len(events), BATCH_SIZE):
+        _post(events[start:start + BATCH_SIZE], collector_url, api_key)
+
+
+def _post(events: list[Event], collector_url: str, api_key: str) -> None:
     payload = json.dumps({"events": [asdict(e) for e in events]}).encode()
     req = urllib.request.Request(
         f"{collector_url.rstrip('/')}/ingest",
