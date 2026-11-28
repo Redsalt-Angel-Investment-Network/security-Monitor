@@ -95,12 +95,14 @@ scripts/setup.py          generates .env with per-source keys
 tests/                    python -m unittest discover -s tests
 atomic-tests/             attack yourself to verify detections
 AGENTS.md                 instructions for AI coding agents working on this repo
+CLAUDE.md                 imports AGENTS.md for Claude Code
 FEATURES.md               product scope: who it's for, features, non-goals
 ARCHITECTURE.md           components, deployment, data model, design decisions
 HOW_IT_WORKS.md           tour of the pipeline, sources, rules and storage
 THREAT_MODEL.md           how the monitor itself could be attacked (STRIDE)
 SECURITY.md               reporting vulnerabilities; operator security checklist
 RUNBOOKS.md               per rule: confirm it's real, then fix it
+PILOT.md                  how to run a 2-week pilot with a startup (+ pilots-template.md)
 ```
 
 ## Security principles

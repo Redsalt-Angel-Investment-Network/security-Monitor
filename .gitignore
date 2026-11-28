@@ -11,3 +11,6 @@ data/
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Private pilot notes (describe customers' weak spots)
+pilots/
